@@ -83,7 +83,22 @@ def public_health(argv):
     return 0 if payload.get("ok") is True else 1
 
 
+def strict_object(argv):
+    """Reject ambiguous provider evidence before evaluating provider predicates."""
+    if len(argv) != 3:
+        return 2
+    try:
+        payload = json.loads(Path(argv[2]).read_text(encoding="utf-8"),
+                             object_pairs_hook=unique_object,
+                             parse_constant=reject_constant)
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return 2
+    return 0 if isinstance(payload, dict) else 1
+
+
 def main(argv):
+    if len(argv) > 1 and argv[1] == "--strict-object":
+        return strict_object(argv)
     if len(argv) > 1 and argv[1] == "--public-health":
         return public_health(argv)
     required_names = ()

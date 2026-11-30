@@ -62,6 +62,8 @@ jobs:
               "https://optibrain.opticable.ca/v1/system/providers" 2>/dev/null || printf 'curl-error')"
             if [[ "$provider_code" != "200" ]]; then
               failed+=("provider-inventory: authenticated inventory HTTP $provider_code")
+            elif ! python3 ops/health/readiness_guard.py --strict-object "$provider_body" >/dev/null 2>&1; then
+              failed+=("provider-inventory: invalid or ambiguous JSON evidence")
             else
               providers="$(cat "$provider_body")"
               check_provider() {
