@@ -13,6 +13,10 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: optibrain-production-health
+  cancel-in-progress: false
+
 jobs:
   health:
     runs-on: ubuntu-latest
@@ -30,18 +34,23 @@ jobs:
         run: |
           set +e
           failed=()
+          recovery_proven=false
           check() {
-            local name="$1"
-            local url="$2"
-            if ! curl --fail --silent --show-error --max-time 15 "$url" >/dev/null; then
-              failed+=("$name: $url")
+            local name="$1" url="$2" marker="$3" body code rc=0
+            body="$(mktemp)" || { failed+=("$name: cannot create observation file"); return; }
+            code="$(curl --silent --show-error --max-time 15 -o "$body" -w "%{http_code}" "$url" 2>/dev/null)" || rc=$?
+            if (( rc != 0 )) || [[ "$code" != "200" ]]; then
+              failed+=("$name: transport or HTTP failure (curl exit $rc)")
+            elif ! python3 ops/health/readiness_guard.py --public-health "$marker" "$body" >/dev/null 2>&1; then
+              failed+=("$name: missing or invalid positive health evidence")
             fi
+            rm -f "$body"
           }
 
-          check "workflow-api" "https://optibrain.opticable.ca/v1/system/health"
-          check "password-pdf" "https://optibrain.opticable.ca/pdf/health"
-          check "omada-site" "https://optibrain.opticable.ca/omada/api/health"
-          check "control-plane" "https://opticable-control-plane.yboucher.workers.dev/health"
+          check "workflow-api" "https://optibrain.opticable.ca/v1/system/health" status
+          check "password-pdf" "https://optibrain.opticable.ca/pdf/health" status
+          check "omada-site" "https://optibrain.opticable.ca/omada/api/health" ok
+          check "control-plane" "https://opticable-control-plane.yboucher.workers.dev/health" ok
 
           if [[ -z "$CORE_API_KEY" ]]; then
             failed+=("provider-inventory: missing OPTICABLE_CORE_API_KEY GitHub secret")
@@ -53,6 +62,8 @@ jobs:
               "https://optibrain.opticable.ca/v1/system/providers" 2>/dev/null || printf 'curl-error')"
             if [[ "$provider_code" != "200" ]]; then
               failed+=("provider-inventory: authenticated inventory HTTP $provider_code")
+            elif ! python3 ops/health/readiness_guard.py --strict-object "$provider_body" >/dev/null 2>&1; then
+              failed+=("provider-inventory: invalid or ambiguous JSON evidence")
             else
               providers="$(cat "$provider_body")"
               check_provider() {
@@ -72,17 +83,29 @@ jobs:
               check_provider '.providers.openai.configured == true and .providers.openai.model_configured == true' "OpenAI unconfigured"
               check_provider '.providers.anthropic.configured == true and .providers.anthropic.model_configured == true' "Anthropic unconfigured"
               readiness_body="$(mktemp)"
+              readiness_rc=0
               readiness_code="$(curl --silent --show-error --max-time 15 -o "$readiness_body" -w "%{http_code}" \
-                -H "X-API-Key: $CORE_API_KEY" "https://optibrain.opticable.ca/v1/system/readiness" 2>/dev/null || true)"
-              if [[ "$readiness_code" == "200" ]]; then
+                -H "X-API-Key: $CORE_API_KEY" "https://optibrain.opticable.ca/v1/system/readiness" 2>/dev/null)" || readiness_rc=$?
+              if (( readiness_rc == 0 )) && [[ "$readiness_code" == "200" ]]; then
+                # Fail closed on missing, malformed or unexpected readiness signals.
+                # UNKNOWN/DEGRADED are non-paging by established policy.
+                guard_findings="$(mktemp)"
+                guard_rc=0
+                python3 ops/health/readiness_guard.py "$readiness_body" > "$guard_findings" 2>/dev/null || guard_rc=$?
+                if (( guard_rc != 0 )) && ! grep -q '[^[:space:]]' "$guard_findings"; then
+                  failed+=("readiness: parser failed without diagnostic (exit $guard_rc)")
+                fi
                 while IFS= read -r attention; do
-                  failed+=("readiness: $attention")
-                done < <(jq -r '.signals[] | select(.state == "ACTION REQUIRED") | .name' "$readiness_body")
-              elif [[ "$readiness_code" != "404" ]]; then
-                failed+=("readiness: authenticated summary HTTP $readiness_code")
+                  [[ -n "$attention" ]] && failed+=("readiness: $attention")
+                done < "$guard_findings"
+                rm -f "$guard_findings"
+                # Recovery requires positive evidence; soft warnings do not page.
+                if python3 ops/health/readiness_guard.py --recovery-check "$readiness_body" >/dev/null 2>&1; then
+                  recovery_proven=true
+                fi
+              else
+                failed+=("readiness: authenticated summary transport or HTTP failure (curl exit $readiness_rc)")
               fi
-              # A missing endpoint during the bounded 1.11 -> 1.12 rollout is
-              # informational. UNKNOWN/soft warnings do not create incidents.
               rm -f "$readiness_body" "$provider_body"
             fi
           fi
@@ -90,16 +113,23 @@ jobs:
           if (( ${#failed[@]} > 0 )); then
             printf '%s\n' "${failed[@]}" > /tmp/failed-health.txt
             echo "healthy=false" >> "$GITHUB_OUTPUT"
+            echo "recovery_proven=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           echo "healthy=true" >> "$GITHUB_OUTPUT"
+          echo "recovery_proven=$recovery_proven" >> "$GITHUB_OUTPUT"
+          if [[ "$recovery_proven" != "true" ]]; then
+            echo "::notice::No new incident; recovery not proven. Existing incident remains open."
+          fi
 
       - name: Open or update incident issue
         if: steps.check.outputs.healthy == 'false'
         shell: bash
         run: |
-          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$HEALTH_ISSUE_TITLE in:title" --json number --jq '.[0].number // empty')"
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq '.[] | select(.title == "OptiBrain production health check failing" and .pull_request == null) | .number' \
+            | sort -n | head -n 1)"
           body_file="$(mktemp)"
           printf 'Automated OptiBrain health check failed.\n\nFailed endpoints:\n\n' > "$body_file"
           sort -u /tmp/failed-health.txt | sed 's/^/- /' >> "$body_file"
@@ -115,10 +145,12 @@ jobs:
           exit 1
 
       - name: Close recovered incident
-        if: steps.check.outputs.healthy == 'true'
+        if: steps.check.outputs.healthy == 'true' && steps.check.outputs.recovery_proven == 'true'
         shell: bash
         run: |
-          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$HEALTH_ISSUE_TITLE in:title" --json number --jq '.[0].number // empty')"
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq '.[] | select(.title == "OptiBrain production health check failing" and .pull_request == null) | .number' \
+            | sort -n | head -n 1)"
           if [[ -n "$existing" ]]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Automated health check recovered at $(date -u +'%Y-%m-%d %H:%M:%S') UTC. All monitored endpoints are healthy."
             gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --reason completed
